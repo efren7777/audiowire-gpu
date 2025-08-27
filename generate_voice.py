@@ -328,9 +328,6 @@ def list_voices():
 @app.post("/synthesize")
 def synthesize(req: SynthesizeRequest):
     """Synthesize text with a single voice."""
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model not ready")
-    
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Empty text")
     
@@ -369,9 +366,6 @@ def synthesize(req: SynthesizeRequest):
 @app.post("/synthesize-all")
 def synthesize_all(req: SynthesizeAllRequest):
     """Synthesize text with all (or specified) voices, return as ZIP."""
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model not ready")
-    
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Empty text")
     
