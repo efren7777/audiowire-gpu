@@ -20,6 +20,7 @@ import json
 import zipfile
 import logging
 import datetime as dt
+import pytz
 from pathlib import Path
 from typing import Optional, List
 import unicodedata
@@ -43,7 +44,8 @@ PORT = int(os.getenv("PORT", "8000"))
 # ================== Logging Setup ==================
 LOG_DIR = Path("/home/efrench/log/voice_generator")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / f"{dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d')}.log"
+central = pytz.timezone('US/Central')
+LOG_FILE = LOG_DIR / f"{dt.datetime.now(central).strftime('%Y-%m-%d')}.log"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,14 +59,15 @@ from chatterbox.tts import ChatterboxTTS
 
 # ================== Global State ===================
 device = "cuda" if torch.cuda.is_available() else "cpu"
-model: Optional[ChatterboxTTS] = None
-model_sr: Optional[int] = None
+# Remove global model - will load fresh for each request
+# model: Optional[ChatterboxTTS] = None
+# model_sr: Optional[int] = None
+DEFAULT_SR = 24000  # Default sample rate
 
 # ================== FastAPI Setup ==================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
-    global model, model_sr
     logger.info("Starting voice generator service...")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     
@@ -80,14 +83,8 @@ async def lifespan(app: FastAPI):
             except:
                 pass
     
-    logger.info("Loading TTS model...")
-    try:
-        model = ChatterboxTTS.from_pretrained(device=device)
-        model_sr = getattr(model, "sr", 24000)
-        logger.info(f"Model loaded successfully. sample_rate={model_sr}")
-    except Exception as e:
-        logger.error(f"Failed to load TTS model: {e}")
-        raise
+    # Don't preload model - will load fresh for each request
+    logger.info("Service ready - model will be loaded fresh for each request")
 
     yield
 
@@ -115,44 +112,30 @@ def normalize_text(t: str) -> str:
     t = re.sub(r"\n{3,}", "\n\n", t).strip()
     return t
 
-def split_into_chunks(t: str, max_len: int = 450) -> List[str]:
+def split_into_chunks(t: str, max_len: int = 800) -> List[str]:
     """
     Split text into chunks on sentence boundaries.
+    Larger chunks = fewer model calls = faster processing.
     
-    450 chars ≈ 80-90 words ≈ 15-20 seconds of speech
-    This is a sweet spot that balances speed and quality.
+    800 chars ≈ 150 words ≈ 30-40 seconds of speech
+    This is aggressive but should work well for most models.
     """
     sentences = re.split(r'(?<=[.!?])\s+', t)
     chunks, cur = [], ""
     
     for s in sentences:
-        # If single sentence is too long, split on punctuation
+        # If single sentence is too long, split on commas or other punctuation
         if len(s) > max_len:
-            # First try semicolons and colons
-            parts = re.split(r'(?<=[;:])\s+', s)
-            if len(parts) == 1:
-                # If no semicolons/colons, try commas
-                parts = re.split(r'(?<=[,])\s+', s)
-            
+            # Try to split on commas, semicolons, or colons
+            parts = re.split(r'(?<=[,;:])\s+', s)
             for part in parts:
                 if len(part) > max_len:
-                    # If still too long, force split at word boundaries
-                    words = part.split()
-                    temp_chunk = ""
-                    for word in words:
-                        if len(temp_chunk) + len(word) + 1 <= max_len:
-                            temp_chunk = (temp_chunk + " " + word).strip()
-                        else:
-                            if temp_chunk:
-                                chunks.append(temp_chunk)
-                            temp_chunk = word
-                    if temp_chunk:
-                        if cur and len(cur) + len(temp_chunk) + 1 <= max_len:
-                            cur = (cur + " " + temp_chunk).strip()
-                        else:
-                            if cur:
-                                chunks.append(cur)
-                            cur = temp_chunk
+                    # If still too long, force split at max_len
+                    while len(part) > max_len:
+                        chunks.append(part[:max_len])
+                        part = part[max_len:]
+                    if part:
+                        cur = part
                 elif len(cur) + len(part) + 1 <= max_len:
                     cur = (cur + " " + part).strip()
                 else:
@@ -169,40 +152,10 @@ def split_into_chunks(t: str, max_len: int = 450) -> List[str]:
     if cur:
         chunks.append(cur)
     
-    # Log chunk statistics for debugging
-    if chunks:
-        avg_len = sum(len(c) for c in chunks) / len(chunks)
-        logger.debug(f"Chunking stats: {len(chunks)} chunks, avg {avg_len:.0f} chars, max {max(len(c) for c in chunks)} chars")
-    
     return chunks
 
-def ensure_mono_resampled(wav_path: Path, target_sr: int, max_duration_seconds: float = 15.0) -> Path:
-    """
-    Process WAV file: mono, resample, trim silence, normalize, and limit duration.
-    Returns a persistent processed file that won't be deleted.
-    
-    Args:
-        wav_path: Path to input WAV file
-        target_sr: Target sample rate
-        max_duration_seconds: Maximum duration to keep (default 15 seconds)
-    """
-    # Create a cache directory for processed files
-    cache_dir = OUT_DIR / ".voice_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Create a unique filename for this processed version
-    cache_filename = f"{wav_path.stem}_{target_sr}hz_{max_duration_seconds}s.proc.wav"
-    proc_path = cache_dir / cache_filename
-    
-    # Check if already processed
-    if proc_path.exists():
-        # Check if source file is newer than cached version
-        if proc_path.stat().st_mtime >= wav_path.stat().st_mtime:
-            logger.debug(f"Using cached processed file: {proc_path.name}")
-            return proc_path
-    
-    logger.info(f"Processing voice file: {wav_path.name}")
-    
+def ensure_mono_resampled(wav_path: Path, target_sr: int) -> Path:
+    """Process WAV file: mono, resample, trim silence, normalize."""
     wav, sr = ta.load(str(wav_path))
     
     # Convert to mono
@@ -215,13 +168,6 @@ def ensure_mono_resampled(wav_path: Path, target_sr: int, max_duration_seconds: 
         wav = resampler(wav)
         sr = target_sr
     
-    # Limit duration BEFORE expensive processing
-    max_samples = int(max_duration_seconds * sr)
-    if wav.shape[1] > max_samples:
-        logger.info(f"Trimming {wav_path.name} from {wav.shape[1]/sr:.1f}s to {max_duration_seconds}s")
-        # Take the first N seconds (usually the clearest part)
-        wav = wav[:, :max_samples]
-    
     # Convert to AudioSegment for silence trimming
     wav_np = wav.squeeze(0).numpy()
     seg = AudioSegment(
@@ -232,10 +178,6 @@ def ensure_mono_resampled(wav_path: Path, target_sr: int, max_duration_seconds: 
     # Trim silence
     seg = seg.strip_silence(silence_len=200, silence_thresh=-40)
     
-    # Limit duration again after silence trimming
-    if len(seg) > max_duration_seconds * 1000:  # AudioSegment uses milliseconds
-        seg = seg[:int(max_duration_seconds * 1000)]
-    
     # Back to tensor and normalize
     samples = torch.tensor(seg.get_array_of_samples(), dtype=torch.float32) / 32767.0
     wav = samples.unsqueeze(0)
@@ -243,15 +185,16 @@ def ensure_mono_resampled(wav_path: Path, target_sr: int, max_duration_seconds: 
     if peak > 0:
         wav = wav / peak * 0.9
     
-    # Save to cache directory (persistent)
+    # Save to temp file
+    with tempfile.NamedTemporaryFile(suffix=".wav", dir=OUT_DIR, delete=False) as tmp:
+        proc_path = Path(tmp.name)
     ta.save(str(proc_path), wav, sr)
-    
-    logger.debug(f"Processed and cached {wav_path.name}: {len(seg)/1000:.1f}s @ {sr}Hz -> {proc_path.name}")
     return proc_path
 
-def generate_audio(text: str, voice_path: Optional[Path] = None, chunk_size: int = 450, pause_seconds: float = 0.15) -> bytes:
+def generate_audio(text: str, voice_path: Optional[Path] = None, chunk_size: int = 800, pause_seconds: float = 0.1) -> bytes:
     """
     Generate audio for text using specified voice, return MP3 bytes.
+    Loads model fresh for each request to avoid bad states.
     
     Args:
         text: Text to synthesize
@@ -265,13 +208,23 @@ def generate_audio(text: str, voice_path: Optional[Path] = None, chunk_size: int
     voice_name = voice_path.stem if voice_path else "default"
     logger.info(f"Processing {voice_name}: {len(chunks)} chunks (text_len={len(text)}, chunk_size={chunk_size})")
     
+    # Load model fresh for this request
+    logger.info(f"Loading TTS model fresh for {voice_name}...")
+    try:
+        model = ChatterboxTTS.from_pretrained(device=device)
+        model_sr = getattr(model, "sr", DEFAULT_SR)
+        logger.info(f"Model loaded successfully for {voice_name}. sample_rate={model_sr}")
+    except Exception as e:
+        logger.error(f"Failed to load TTS model for {voice_name}: {e}")
+        raise
+    
     # Process voice prompt if provided
+    proc_prompt = None
     proc_prompt_str = None
     if voice_path:
-        # Get processed prompt (will use cache if available)
         proc_prompt = ensure_mono_resampled(voice_path, target_sr=model_sr)
         proc_prompt_str = str(proc_prompt)
-        # Note: We do NOT delete proc_prompt anymore - it's cached!
+        logger.debug(f"Processed prompt for {voice_path.name}")
     
     try:
         # Pre-create pause tensor (reuse for all chunks)
@@ -319,31 +272,45 @@ def generate_audio(text: str, voice_path: Optional[Path] = None, chunk_size: int
         logger.info(f"Completed {voice_name}: {len(mp3_buffer.getvalue())} bytes")
         return mp3_buffer.read()
             
-    except Exception as e:
-        logger.error(f"Error generating audio for {voice_name}: {e}")
-        raise
+    finally:
+        # Clean up temp file only if we created a new one
+        if proc_prompt and proc_prompt.exists():
+            try:
+                proc_prompt.unlink()
+            except:
+                pass
+        
+        # Clean up model to free memory
+        logger.info(f"Cleaning up model for {voice_name}")
+        try:
+            del model
+            if device == "cuda":
+                torch.cuda.empty_cache()
+        except:
+            pass
 
 # ================== Request Models ==================
 class SynthesizeRequest(BaseModel):
     text: str = Field(..., description="Text to synthesize")
     voice: Optional[str] = Field(None, description="Voice name (without .wav)")
-    chunk_size: Optional[int] = Field(450, description="Max chunk size (350-550 recommended for quality)")
-    pause_seconds: Optional[float] = Field(0.15, description="Pause between chunks (0.1-0.3)")
+    chunk_size: Optional[int] = Field(800, description="Max chunk size (larger=faster, 500-1200 recommended)")
+    pause_seconds: Optional[float] = Field(0.1, description="Pause between chunks")
 
 class SynthesizeAllRequest(BaseModel):
     text: str = Field(..., description="Text to synthesize")
     voices: Optional[List[str]] = Field(None, description="List of voices to use (None = all)")
-    chunk_size: Optional[int] = Field(450, description="Max chunk size (350-550 recommended for quality)")
-    pause_seconds: Optional[float] = Field(0.15, description="Pause between chunks (0.1-0.3)")
+    chunk_size: Optional[int] = Field(800, description="Max chunk size (larger=faster, 500-1200 recommended)")
+    pause_seconds: Optional[float] = Field(0.1, description="Pause between chunks")
 
 # ================== API Endpoints ==================
 @app.get("/health")
 def health():
     """Check if service is ready."""
     return {
-        "status": "ok" if model is not None else "loading",
+        "status": "ok",  # Always ready since we load model per request
         "device": device,
-        "sample_rate": model_sr
+        "sample_rate": DEFAULT_SR,
+        "mode": "fresh-per-request"
     }
 
 @app.get("/voices")
@@ -378,12 +345,12 @@ def synthesize(req: SynthesizeRequest):
                 if not voice_path.exists():
                     raise HTTPException(status_code=404, detail=f"Voice not found: {req.voice}")
         
-        logger.info(f"Synthesizing with voice: {req.voice or 'default'}, chunk_size: {req.chunk_size or 450}")
+        logger.info(f"Synthesizing with voice: {req.voice or 'default'}, chunk_size: {req.chunk_size or 800}")
         mp3_bytes = generate_audio(
             req.text, 
             voice_path, 
-            chunk_size=req.chunk_size or 450,
-            pause_seconds=req.pause_seconds or 0.15
+            chunk_size=req.chunk_size or 800,
+            pause_seconds=req.pause_seconds or 0.1
         )
         
         filename = f"{req.voice or 'default'}_tts.mp3"
@@ -418,8 +385,8 @@ def synthesize_all(req: SynthesizeAllRequest):
     if not voices:
         raise HTTPException(status_code=404, detail="No voices found")
     
-    chunk_size = req.chunk_size or 450
-    pause_seconds = req.pause_seconds or 0.15
+    chunk_size = req.chunk_size or 800
+    pause_seconds = req.pause_seconds or 0.1
     
     logger.info(f"Synthesizing with {len(voices)} voices, chunk_size: {chunk_size}")
     
@@ -466,42 +433,6 @@ def synthesize_all(req: SynthesizeAllRequest):
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
-
-@app.get("/cache-info")
-def cache_info():
-    """Get information about the voice cache."""
-    cache_dir = OUT_DIR / ".voice_cache"
-    if cache_dir.exists():
-        files = list(cache_dir.glob("*.proc.wav"))
-        total_size = sum(f.stat().st_size for f in files) / 1e6  # MB
-        return {
-            "cache_dir": str(cache_dir),
-            "num_files": len(files),
-            "total_size_mb": round(total_size, 2),
-            "files": [f.name for f in files]
-        }
-    else:
-        return {
-            "cache_dir": str(cache_dir),
-            "num_files": 0,
-            "total_size_mb": 0,
-            "files": []
-        }
-
-@app.post("/clear-cache")
-def clear_cache():
-    """Clear the voice cache (useful for testing or if voices change)."""
-    cache_dir = OUT_DIR / ".voice_cache"
-    if cache_dir.exists():
-        import shutil
-        try:
-            shutil.rmtree(cache_dir)
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            return {"status": "success", "message": "Cache cleared"}
-        except Exception as e:
-            return {"status": "error", "message": str(e)}
-    else:
-        return {"status": "success", "message": "No cache to clear"}
 
 # ================== Main ==================
 if __name__ == "__main__":
