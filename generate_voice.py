@@ -300,8 +300,9 @@ class ReliableTTSService:
             # Concatenate all segments
             full_wav = torch.cat(wav_segments, dim=1)
             
-            # Add 2-second silence padding at the end to prevent word cutoff
-            padding_samples = int(self.model_sr * 2.0)
+            # Add 5-second silence padding at the end to prevent any cutoff
+            # This ensures even aggressive MP3 encoders won't cut the audio
+            padding_samples = int(self.model_sr * 5.0)
             padding = torch.zeros((1, padding_samples))
             full_wav = torch.cat([full_wav, padding], dim=1)
             
@@ -312,10 +313,22 @@ class ReliableTTSService:
             ta.save(wav_buffer, wav_int16, self.model_sr, format="wav")
             wav_buffer.seek(0)
             
-            # Convert to MP3
+            # Convert to MP3 with multiple safety measures
             audio = AudioSegment.from_wav(wav_buffer)
+            
+            # Add an additional 1 second of silence using pydub as extra insurance
+            silence = AudioSegment.silent(duration=1000, frame_rate=self.model_sr)
+            audio = audio + silence
+            
             mp3_buffer = io.BytesIO()
-            audio.export(mp3_buffer, format="mp3", bitrate="192k", parameters=["-threads", "2"])
+            # Use highest quality encoding settings to prevent any frame loss
+            audio.export(mp3_buffer, format="mp3", 
+                        codec="libmp3lame",
+                        bitrate="320k",  # Maximum bitrate for best quality
+                        parameters=["-q:a", "0",  # Highest quality VBR
+                                   "-b:a", "320k",  # Force 320k bitrate
+                                   "-ar", str(self.model_sr),  # Explicit sample rate
+                                   "-ac", "1"])  # Mono audio
             mp3_buffer.seek(0)
             
             result = mp3_buffer.read()
@@ -461,14 +474,14 @@ app.add_middleware(
 class SynthesizeRequest(BaseModel):
     text: str = Field(..., description="Text to synthesize")
     voice: Optional[str] = Field(None, description="Voice name (without .wav)")
-    chunk_size: Optional[int] = Field(800, description="Max chunk size (larger=faster, 500-1200 recommended)")
-    pause_seconds: Optional[float] = Field(0.1, description="Pause between chunks")
+    chunk_size: Optional[int] = Field(400, description="Max chunk size (smaller=better quality, 300-600 recommended)")
+    pause_seconds: Optional[float] = Field(0.15, description="Pause between chunks")
 
 class SynthesizeAllRequest(BaseModel):
     text: str = Field(..., description="Text to synthesize")
     voices: Optional[List[str]] = Field(None, description="List of voices to use (None = all)")
-    chunk_size: Optional[int] = Field(800, description="Max chunk size (larger=faster, 500-1200 recommended)")
-    pause_seconds: Optional[float] = Field(0.1, description="Pause between chunks")
+    chunk_size: Optional[int] = Field(400, description="Max chunk size (smaller=better quality, 300-600 recommended)")
+    pause_seconds: Optional[float] = Field(0.15, description="Pause between chunks")
 
 # ================== API Endpoints ==================
 @app.get("/health")
@@ -504,13 +517,13 @@ def synthesize(req: SynthesizeRequest):
                 if not voice_path.exists():
                     raise HTTPException(status_code=404, detail=f"Voice not found: {req.voice}")
         
-        logger.info(f"Reliable synthesis: voice={req.voice or 'default'}, chunk_size={req.chunk_size or 800}, text_len={len(req.text)}")
+        logger.info(f"Reliable synthesis: voice={req.voice or 'default'}, chunk_size={req.chunk_size or 400}, text_len={len(req.text)}")
         
         mp3_bytes = tts_service.generate_audio_reliable(
             req.text, 
             voice_path, 
-            chunk_size=req.chunk_size or 800,
-            pause_seconds=req.pause_seconds or 0.1
+            chunk_size=req.chunk_size or 400,
+            pause_seconds=req.pause_seconds or 0.15
         )
         
         filename = f"{req.voice or 'default'}_tts.mp3"
@@ -542,8 +555,8 @@ def synthesize_all(req: SynthesizeAllRequest):
     if not voices:
         raise HTTPException(status_code=404, detail="No voices found")
     
-    chunk_size = req.chunk_size or 800
-    pause_seconds = req.pause_seconds or 0.1
+    chunk_size = req.chunk_size or 400
+    pause_seconds = req.pause_seconds or 0.15
     
     logger.info(f"Reliable synthesize-all: {len(voices)} voices, chunk_size={chunk_size}, text_len={len(req.text)}")
     
